@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from PIL import Image
-from scripts.build_photos_json import FOLDER, build_gallery, scan_folder
+from scripts.build_photos_json import FOLDER, build_gallery, escape_query_value, scan_folder
 
 
 class Request:
@@ -18,7 +18,7 @@ class Request:
 
 class FakeDrive:
     def __init__(self):
-        self.public = {"root", "album", "photo", "video", "nested"}
+        self.public = {"root", "album", "photo", "video", "nested", "shortcut", "extra"}
         self.children = {
             "root": [
                 {"id": "photo", "name": "Picture.jpg", "mimeType": "image/jpeg",
@@ -28,6 +28,7 @@ class FakeDrive:
                 {"id": "private", "name": "Private.jpg", "mimeType": "image/jpeg"},
                 {"id": "hidden", "name": "Hidden", "mimeType": FOLDER},
                 {"id": "shortcut", "name": "Shortcut", "mimeType": "application/vnd.google-apps.shortcut"},
+                {"id": "extra", "name": "PDF.pdf", "mimeType": "application/pdf"},
             ],
             "album": [
                 {"id": "video", "name": "Performance.mp4", "mimeType": "video/mp4",
@@ -41,19 +42,24 @@ class FakeDrive:
         return self
 
     def permissions(self):
-        return self
+        raise AssertionError("Gallery must not request ACL enumeration as a Viewer")
 
     def get(self, **kwargs):
-        return Request({"id": kwargs["fileId"], "mimeType": FOLDER})
+        return Request({"id": kwargs["fileId"], "name": "GTS Photos", "mimeType": FOLDER})
 
     def list(self, **kwargs):
-        if "fileId" in kwargs:
-            return Request({"permissions": [{"type": "anyone", "role": "reader"}]
-                            if kwargs["fileId"] in self.public else [{"type": "user", "role": "reader"}]})
-        folder = kwargs["q"].split("'")[1]
+        query = kwargs["q"]
+        assert "(visibility = 'anyoneWithLink' or visibility = 'anyoneCanFind')" in query
+        if query.startswith("name = "):
+            # Include another publicly shared folder with the same name to ensure
+            # a match requires the configured folder's ID, not just its name.
+            return Request({"files": [{"id": "same-name-other-folder"}] +
+                            ([{"id": "root"}] if "root" in self.public else [])})
+        folder = query.split("'")[1]
         if folder == "hidden":
             raise AssertionError("Must not scan restricted folders")
-        files = self.children[folder]
+        # Simulate Drive applying visibility before returning files.
+        files = [file for file in self.children[folder] if file["id"] in self.public]
         if not kwargs["pageToken"] and len(files) > 2:
             return Request({"files": files[:2], "nextPageToken": "next"})
         return Request({"files": files[2:] if kwargs["pageToken"] else files})
@@ -88,6 +94,9 @@ class TestGallery(unittest.TestCase):
         self.assertEqual(items[0]["album"], ["Christmas"])
         self.assertEqual(items[0]["resourceKey"], "0-key")
         self.assertEqual(items[1]["album"], [])
+
+    def test_drive_query_literal_escaping(self):
+        self.assertEqual(escape_query_value("A's \\ album"), "A\\'s \\\\ album")
 
     def test_private_root_fails(self):
         drive = FakeDrive()

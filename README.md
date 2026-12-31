@@ -66,8 +66,9 @@ directly on each successful run. It also runs on pushes to main and nightly at
 08:17 UTC (12:17 AM PST / 1:17 AM PDT; scheduled starts can be delayed).
 
 The current service account must have Viewer access to each approved folder,
-and its contents must be publicly link-viewable. Only media with an effective
-`anyone` permission is published; restricted items and shortcuts are skipped.
+and its contents must be publicly link-viewable. Only media returned by Drive's public visibility filters (`anyoneWithLink` or
+`anyoneCanFind`) is published; restricted items and shortcuts are skipped. This
+works with Viewer access and does not require permission-list or edit privileges.
 If the root is inaccessible or a Drive API request fails, the build stops
 instead of publishing an incomplete gallery. If a preview is unavailable, the
 card still links to the original Drive viewer.

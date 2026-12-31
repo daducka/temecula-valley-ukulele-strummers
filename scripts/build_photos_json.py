@@ -16,7 +16,7 @@ from PIL import Image, ImageOps
 
 FOLDER = "application/vnd.google-apps.folder"
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
-PUBLIC_ROLES = {"reader", "commenter", "writer"}
+PUBLIC_VISIBILITY = "(visibility = 'anyoneWithLink' or visibility = 'anyoneCanFind')"
 MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
 
 
@@ -36,18 +36,29 @@ def pages(method, result_key, **kwargs):
             break
 
 
-def is_public(service, file_id):
-    """Check the actual effective sharing; service-account read access alone is insufficient."""
+def escape_query_value(value):
+    """Escape a Drive query string literal (including backslashes and apostrophes)."""
+    return value.replace("\\", "\\\\").replace("'", "\\'")
+
+
+def root_is_public(service, root):
+    """Require a public visibility match for the exact configured folder ID.
+
+    Viewers can search file visibility but cannot always enumerate ACL entries
+    through permissions.list. Search by the folder name, then match its ID so
+    a different public folder with the same name never authorizes this root.
+    """
+    name = escape_query_value(root["name"])
     return any(
-        permission.get("type") == "anyone"
-        and permission.get("role") in PUBLIC_ROLES
-        and not permission.get("deleted", False)
-        for permission in pages(
-            service.permissions().list,
-            "permissions",
-            fileId=file_id,
+        file.get("id") == root["id"]
+        for file in pages(
+            service.files().list,
+            "files",
+            q=f"name = '{name}' and mimeType = '{FOLDER}' and trashed = false and {PUBLIC_VISIBILITY}",
+            fields="nextPageToken,incompleteSearch,files(id)",
+            spaces="drive",
             supportsAllDrives=True,
-            fields="nextPageToken,permissions(type,role,deleted)",
+            includeItemsFromAllDrives=True,
             pageSize=100,
         )
     )
@@ -66,11 +77,11 @@ def scan_folder(service, root_id):
     if not ID_PATTERN.fullmatch(root_id):
         raise ValueError("Invalid Drive folder ID")
     root = execute(service.files().get(
-        fileId=root_id, fields="id,mimeType,trashed", supportsAllDrives=True
+        fileId=root_id, fields="id,name,mimeType,trashed", supportsAllDrives=True
     ))
     if root.get("mimeType") != FOLDER or root.get("trashed"):
         raise ValueError("Configured media root is not an active Drive folder")
-    if not is_public(service, root_id):
+    if not root_is_public(service, root):
         raise ValueError("Configured media folder must be shared with anyone with the link")
 
     pending = [(root_id, ())]
@@ -80,7 +91,7 @@ def scan_folder(service, root_id):
         folder_id, album = pending.pop()
         for file in pages(
             service.files().list, "files",
-            q=f"'{folder_id}' in parents and trashed=false",
+            q=f"'{folder_id}' in parents and trashed = false and {PUBLIC_VISIBILITY}",
             fields=("nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,modifiedTime,"
                     "resourceKey,thumbnailLink)"),
             spaces="drive", pageSize=100,
@@ -93,9 +104,6 @@ def scan_folder(service, root_id):
             mime = file.get("mimeType", "")
             kind = media_type(mime)
             if mime != FOLDER and not kind:
-                continue
-            if not is_public(service, file_id):
-                # Do not publish names, paths, thumbnails or IDs of restricted items.
                 continue
             if mime == FOLDER:
                 pending.append((file_id, album + (file["name"],)))
