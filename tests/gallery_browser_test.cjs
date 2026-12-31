@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const http = require('node:http');
+const { execFileSync } = require('node:child_process');
 const { chromium, firefox, webkit } = require('playwright');
 
 const entries = [
@@ -25,37 +27,45 @@ const config = { collections: [{ id: 'tvus', displayName: 'TVUS', comingSoon: tr
 const root = path.resolve(__dirname, '..');
 const output = path.join(root, 'test-results', 'gallery');
 
-function svg(item) {
+// Serve actual JPEGs over HTTP, exercising the same decoding as published previews.
+const jpegFixtures = new Map();
+function jpeg(item) {
     const colors = ['#5573a3', '#729287', '#9a7770', '#9e8d68', '#72749b'];
     const color = colors[entries.indexOf(item) % colors.length];
-    return '<svg xmlns="http://www.w3.org/2000/svg" width="' + item.width + '" height="' +
-        item.height + '"><rect width="100%" height="100%" fill="' + color + '"/>' +
-        '<rect x="10%" y="10%" width="80%" height="80%" rx="30" fill="none" stroke="#ffffff" stroke-opacity=".35" stroke-width="10"/>' +
-        '</svg>';
+    const key = [item.width, item.height, color].join(':');
+    if (!jpegFixtures.has(key)) {
+        jpegFixtures.set(key, execFileSync('python', ['-c',
+            'from PIL import Image, ImageDraw; import sys; w,h=map(int,sys.argv[1:3]); im=Image.new("RGB",(w,h),sys.argv[3]); ImageDraw.Draw(im).rectangle((w//10,h//10,w*9//10,h*9//10),outline="#e0e0e0",width=8); im.save(sys.stdout.buffer,format="JPEG")',
+            String(item.width), String(item.height), color]));
+    }
+    return jpegFixtures.get(key);
 }
 
+const server = http.createServer((request, response) => {
+    const pathname = new URL(request.url, 'http://localhost').pathname;
+    const send = (contentType, body) => {
+        response.writeHead(200, { 'Content-Type': contentType, 'Cache-Control': 'no-store' });
+        response.end(body);
+    };
+    if (pathname === '/photos-config.json') return send('application/json', JSON.stringify(config));
+    if (pathname === '/photos-gts.json') return send('application/json', JSON.stringify(entries));
+    if (pathname.startsWith('/media-')) {
+        const id = pathname.split('/').pop().replace(/\.jpg$/, '');
+        const item = entries.find(entry => entry.id === id);
+        if (item) return send('image/jpeg', jpeg(item));
+    }
+    const types = { '/photos.html': 'text/html', '/styles.css': 'text/css',
+        '/gallery.js': 'text/javascript', '/script.js': 'text/javascript',
+        '/images/ukulele-icon-transparent.png': 'image/png' };
+    if (types[pathname]) {
+        const file = path.join(root, pathname.slice(1));
+        if (fs.existsSync(file)) return send(types[pathname], fs.readFileSync(file));
+    }
+    response.writeHead(404);
+    response.end();
+});
+
 async function setRoutes(page) {
-    await page.route('http://gallery.test/**', async route => {
-        const pathname = new URL(route.request().url()).pathname;
-        if (pathname === '/photos-config.json') return route.fulfill({ json: config });
-        if (pathname === '/photos-gts.json') return route.fulfill({ json: entries });
-        if (pathname.startsWith('/media-')) {
-            const id = pathname.split('/').pop().replace(/\.jpg$/, '');
-            const item = entries.find(entry => entry.id === id);
-            return route.fulfill({ contentType: 'image/svg+xml', body: svg(item) });
-        }
-        const types = { '/photos.html': 'text/html', '/styles.css': 'text/css',
-            '/gallery.js': 'text/javascript', '/script.js': 'text/javascript' };
-        if (types[pathname]) {
-            return route.fulfill({ contentType: types[pathname],
-                body: fs.readFileSync(path.join(root, pathname.slice(1)), 'utf8') });
-        }
-        if (pathname === '/images/ukulele-icon-transparent.png') {
-            const logo = path.join(root, pathname.slice(1));
-            if (fs.existsSync(logo)) return route.fulfill({ contentType: 'image/png', body: fs.readFileSync(logo) });
-        }
-        return route.fulfill({ status: 404, body: '' });
-    });
     // No real media or third-party content is fetched during fixture tests.
     await page.route('https://drive.google.com/**', route => route.fulfill({
         contentType: 'text/html', body: '<html><body style="margin:0;background:#353535;color:white;display:grid;place-items:center;height:100vh;font:20px sans-serif">Video viewer fixture</body></html>'
@@ -141,7 +151,8 @@ async function runViewport(browser, engine, spec) {
         deviceScaleFactor: 1 });
     try {
         await setRoutes(page);
-        await page.goto('http://gallery.test/photos.html');
+        page.on('pageerror', error => console.error(engine, spec.label, error));
+        await page.goto('http://127.0.0.1:' + server.address().port + '/photos.html');
         await page.getByText('24 items', { exact: true }).waitFor();
         assert.equal(await page.locator('.media-card').count(), 24);
         assert.equal(await page.locator('.media-card-title').count(), 0);
@@ -196,11 +207,22 @@ async function runViewport(browser, engine, spec) {
             await page.waitForFunction(() => !document.querySelector('#media-viewer').open);
         }
         console.log(engine + ' ' + spec.label + ': passed');
+    } catch (error) {
+        console.error(engine, spec.label, await page.evaluate(() => ({
+            viewerOpen: document.querySelector('#media-viewer')?.open,
+            counter: document.querySelector('#viewer-counter')?.textContent,
+            photo: document.querySelector('#viewer-media img')?.outerHTML,
+            naturalWidth: document.querySelector('#viewer-media img')?.naturalWidth,
+            frame: document.querySelector('#viewer-media iframe')?.outerHTML
+        })));
+        throw error;
     } finally { await page.close(); }
 }
 
 (async () => {
     fs.mkdirSync(output, { recursive: true });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
     for (const [name, browserType] of [['chromium', chromium], ['webkit', webkit], ['firefox', firefox]]) {
         const browser = await browserType.launch();
         try {
@@ -209,4 +231,5 @@ async function runViewport(browser, engine, spec) {
             for (const spec of cases) await runViewport(browser, name, spec);
         } finally { await browser.close(); }
     }
+    } finally { server.close(); }
 })().catch(error => { console.error(error); process.exitCode = 1; });
