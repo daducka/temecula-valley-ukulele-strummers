@@ -67,8 +67,21 @@ const server = http.createServer((request, response) => {
 
 async function setRoutes(page) {
     // No real media or third-party content is fetched during fixture tests.
+    // Give the fixture controls their own space, independent of media dimensions.
     await page.route('https://drive.google.com/**', route => route.fulfill({
-        contentType: 'text/html', body: '<html><body style="margin:0;background:#353535;color:white;display:grid;place-items:center;height:100vh;font:20px sans-serif">Video viewer fixture</body></html>'
+        contentType: 'text/html', body: `<!doctype html>
+        <html><head><meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; min-width: 240px; min-height: 256px; height: 100vh;
+            background: black; color: white; display: flex; flex-direction: column; font: 16px sans-serif; }
+        main { flex: 1; display: grid; place-items: center; background: #303030; }
+        footer { padding: 8px; background: #222; display: flex; align-items: center; gap: 8px; }
+        button { min-height: 44px; } input { min-width: 0; flex: 1; }
+        </style></head>
+        <body><main>Video player fixture</main>
+        <footer><button>Play</button><input type="range" aria-label="Seek">
+        <button>Settings</button></footer></body></html>`
     }));
 }
 
@@ -123,7 +136,7 @@ async function checkLayout(page, spec) {
     }
 }
 
-async function checkVideoFit(page, ratio) {
+async function checkPhotoFallbackFit(page, ratio) {
     await page.waitForFunction(expected => {
         const frame = document.querySelector('#viewer-media iframe')?.getBoundingClientRect();
         const stage = document.querySelector('#viewer-media').getBoundingClientRect();
@@ -132,6 +145,39 @@ async function checkVideoFit(page, ratio) {
             && frame.height <= stage.height + 1 && frame.width <= stage.width + 1
             && (Math.abs(frame.height - stage.height) <= 2 || Math.abs(frame.width - stage.width) <= 2);
     }, ratio);
+}
+
+async function checkVideoFrame(page, spec) {
+    await page.waitForFunction(() => {
+        const iframe = document.querySelector('#viewer-media iframe.drive-video-frame');
+        if (!iframe) return false;
+        const frame = iframe.getBoundingClientRect();
+        const stage = document.querySelector('#viewer-media').getBoundingClientRect();
+        return frame.width > 0 && frame.height > 0
+            && Math.abs(frame.left - stage.left) <= 1 && Math.abs(frame.top - stage.top) <= 1
+            && Math.abs(frame.width - stage.width) <= 1 && Math.abs(frame.height - stage.height) <= 1;
+    });
+    await checkLayout(page, spec);
+    assert.equal(await page.locator('#media-viewer').evaluate(el => el.classList.contains('is-video')), true);
+}
+
+// Check that a control strip inside an iframe is both visible and clickable,
+// not just that the outer iframe element has the right geometry.
+async function checkFixtureControls(page) {
+    const selector = '#viewer-media iframe';
+    const frame = page.frameLocator(selector);
+    const play = frame.getByRole('button', { name: 'Play', exact: true });
+    const settings = frame.getByRole('button', { name: 'Settings', exact: true });
+    await play.waitFor();
+    const stage = await page.locator(selector).boundingBox();
+    for (const control of [play, settings]) {
+        const r = await control.boundingBox();
+        assert(r && r.width > 0 && r.height >= 44);
+        assert(r.x >= stage.x - 1 && r.x + r.width <= stage.x + stage.width + 1);
+        assert(r.y >= stage.y - 1 && r.y + r.height <= stage.y + stage.height + 1);
+    }
+    await play.click({ trial: true });
+    await settings.click({ trial: true });
 }
 
 const specs = [
@@ -176,29 +222,46 @@ async function runViewport(browser, engine, spec) {
         if (capture) await page.screenshot({ path: path.join(output, spec.label + '-landscape.png') });
 
         await page.getByRole('button', { name: 'Next media' }).click();
-        await checkVideoFit(page, 1080 / 1920);
+        await checkVideoFrame(page, spec);
         assert.equal(await page.locator('#viewer-media iframe').getAttribute('src'),
             'https://drive.google.com/file/d/video/preview?resourcekey=0-test');
+        if (capture) {
+            await checkFixtureControls(page);
+            await page.screenshot({ path: path.join(output, spec.label + '-vertical-video.png') });
+        }
         // Orientation change while viewer is open.
         if (spec.label === 'phone-portrait') {
             await page.setViewportSize({ width: 844, height: 390 });
-            await checkVideoFit(page, 1080 / 1920);
-            await checkLayout(page, specs[1]);
+            await checkVideoFrame(page, specs[1]);
             await page.setViewportSize({ width: spec.width, height: spec.height });
-            await checkVideoFit(page, 1080 / 1920);
+            await checkVideoFrame(page, spec);
         }
         await page.getByRole('button', { name: 'Next media' }).click();
-        await checkVideoFit(page, 1800 / 1200);
+        await checkPhotoFallbackFit(page, 1800 / 1200);
+        assert.equal(await page.locator('#media-viewer').evaluate(el => el.classList.contains('is-video')), false);
         assert.equal(await page.locator('#viewer-media iframe').getAttribute('src'),
             'https://drive.google.com/file/d/unsupported/preview');
         await page.getByRole('button', { name: 'Next media' }).click();
-        await checkVideoFit(page, 1920 / 1080);
-        if (capture) await page.screenshot({ path: path.join(output, spec.label + '-video.png') });
+        await checkVideoFrame(page, spec);
+        if (capture) {
+            await checkFixtureControls(page);
+            await page.screenshot({ path: path.join(output, spec.label + '-video.png') });
+        }
+        // A landscape movie on a portrait phone is the specific regression.
+        if (engine === 'chromium' && spec.label === 'phone-portrait') {
+            await page.setViewportSize({ width: 844, height: 390 });
+            await checkVideoFrame(page, specs[1]);
+            await checkFixtureControls(page);
+            await page.screenshot({ path: path.join(output, 'phone-landscape-video.png') });
+            await page.setViewportSize({ width: spec.width, height: spec.height });
+            await checkVideoFrame(page, spec);
+        }
 
         await page.getByRole('button', { name: 'Close viewer' }).click();
         await page.waitForFunction(() => !document.querySelector('#viewer-media iframe'));
         assert.equal(await page.locator('#media-viewer').evaluate(el => el.open), false);
         assert.equal(await page.locator('body').evaluate(el => el.classList.contains('modal-open')), false);
+        assert.equal(await page.locator('#media-viewer').evaluate(el => el.classList.contains('is-video')), false);
         if (!spec.mobile) {
             await page.getByRole('button', { name: 'View photo 1', exact: true }).click();
             await page.keyboard.press('ArrowRight');

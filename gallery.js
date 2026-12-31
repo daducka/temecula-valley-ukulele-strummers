@@ -46,7 +46,7 @@
         }
 
         function sizeFrame() {
-            const frame = viewerMedia.querySelector('iframe');
+            const frame = viewerMedia.querySelector('.drive-photo-frame');
             if (!frame || !viewer.open) return;
             const width = viewerMedia.clientWidth;
             const height = viewerMedia.clientHeight;
@@ -58,11 +58,16 @@
         }
 
         function showDriveFrame(item) {
-            // Fit the player to the media dimensions, not a fixed landscape rectangle.
             const frame = document.createElement('iframe');
-            const ratio = Number(item.width) / Number(item.height);
-            frame.dataset.aspectRatio = String(Number.isFinite(ratio) && ratio > 0
-                ? ratio : (item.type === 'video' ? 16 / 9 : 4 / 3));
+            const isVideo = item.type === 'video';
+            // A Drive video player includes controls as well as the video. Give its
+            // entire UI the available stage; Drive handles the video's aspect ratio.
+            // Fallback photos can still fit tightly to their known dimensions.
+            frame.className = isVideo ? 'drive-video-frame' : 'drive-photo-frame';
+            if (!isVideo) {
+                const ratio = Number(item.width) / Number(item.height);
+                frame.dataset.aspectRatio = String(Number.isFinite(ratio) && ratio > 0 ? ratio : 4 / 3);
+            }
             frame.src = driveUrl(item, 'preview');
             frame.title = item.type === 'video' ? 'Video player' : 'Photo viewer';
             frame.allow = 'autoplay; fullscreen';
@@ -75,6 +80,7 @@
             if (index < 0 || index >= visibleItems.length) return;
             viewerIndex = index;
             const item = visibleItems[index];
+            viewer.classList.toggle('is-video', item.type === 'video');
             get('viewer-counter').textContent = `${index + 1} / ${visibleItems.length}`;
             get('viewer-prev').disabled = index === 0;
             get('viewer-next').disabled = index === visibleItems.length - 1;
@@ -249,6 +255,7 @@
         viewerMedia.addEventListener('touchcancel', () => { swipeStart = null; });
         viewer.addEventListener('close', () => {
             viewerMedia.replaceChildren();
+            viewer.classList.remove('is-video');
             swipeStart = null;
             document.body.classList.remove('modal-open');
             if (opener && opener.isConnected) opener.focus();
