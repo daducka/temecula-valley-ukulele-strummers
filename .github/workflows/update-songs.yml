@@ -39,9 +39,17 @@ jobs:
       - name: Install browser test dependencies
         run: |
           npm install --no-save --no-package-lock playwright@1.56.1
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium webkit firefox
       - name: Test responsive viewer
         run: node tests/gallery_browser_test.cjs
+      - name: Upload viewport screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gallery-viewport-screenshots
+          path: test-results/gallery/
+          retention-days: 3
+          if-no-files-found: warn
 
   verify-gallery:
     # Manual feature-branch runs always verify only. On main, opt in via the input.
