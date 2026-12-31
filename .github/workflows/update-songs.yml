@@ -1,58 +1,112 @@
-name: Update Songs from Google Drive
+name: Sync Google Drive and deploy website
 
 on:
-  # Run daily at midnight UTC
+  # 12:17 AM Pacific Standard Time / 1:17 AM Pacific Daylight Time.
   schedule:
-    - cron: '0 0 * * *'
-  
-  # Allow manual trigger
+    - cron: '17 8 * * *'
+  push:
+    branches: [main]
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+
+# Serialize the entire sync/deploy sequence, including manual runs.
+concurrency:
+  group: github-pages-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  update-songs:
+  test-pr:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: node --check gallery.js
+
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      
+        with:
+          ref: main
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
-      
+          cache: pip
+
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-      
-      - name: Build songs.json files
+        run: pip install -r requirements.txt
+
+      - name: Test gallery sync
+        run: python -m unittest discover -s tests -v
+
+      - name: Check gallery JavaScript syntax
+        run: node --check gallery.js
+
+      - name: Sync songbooks
         env:
           SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
           DRIVE_FOLDER_ID_TVUS: ${{ secrets.DRIVE_FOLDER_ID_TVUS }}
           DRIVE_FOLDER_ID_GTS: ${{ secrets.DRIVE_FOLDER_ID_GTS }}
           CONFIG_PATH: config.json
+        run: python scripts/build_songs_json.py
+
+      - name: Stage static website
         run: |
-          python scripts/build_songs_json.py
-      
-      - name: Check for changes
-        id: git-check
+          mkdir -p _site
+          cp *.html *.css *.js *.json CNAME _site/
+          cp -R images _site/images
+
+      - name: Sync public photos and video listings
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+        run: python scripts/build_photos_json.py --output _site
+
+      - name: Commit songbook changes
         run: |
-          git diff --exit-code songs-*.json || echo "changed=true" >> $GITHUB_OUTPUT
-      
-      - name: Commit and push changes
-        if: steps.git-check.outputs.changed == 'true'
-        run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
           git add songs-*.json
-          git commit -m "Update songs JSON files from Google Drive"
-          git push
-      
-      - name: No changes detected
-        if: steps.git-check.outputs.changed != 'true'
-        run: |
-          echo "No changes to songs.json - skipping commit"
+          if ! git diff --cached --quiet; then
+            git commit -m "Update songs JSON files from Google Drive"
+            git push origin HEAD:main
+          fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload website artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

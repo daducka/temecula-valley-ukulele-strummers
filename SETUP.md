@@ -213,7 +213,7 @@ Now that everything is configured, test the workflow on GitHub.
 
 1. Go to your GitHub repository
 2. Click on the "Actions" tab
-3. In the left sidebar, click "Update Songs from Google Drive"
+3. In the left sidebar, click "Sync Google Drive and deploy website"
 4. Click the "Run workflow" button (on the right side)
 5. Select the branch (usually `main`)
 6. Click the green "Run workflow" button
@@ -234,7 +234,7 @@ If the workflow succeeds:
 
 ## Step 6: Verify Automatic Scheduling
 
-The workflow is configured to run automatically every day at midnight UTC. You don't need to do anything - it will run on its own schedule.
+The workflow is configured to run automatically every day at 08:17 UTC (12:17 AM PST / 1:17 AM PDT). You don't need to do anything - it will run on its own schedule.
 
 To check when it last ran:
 1. Go to the "Actions" tab
@@ -360,7 +360,7 @@ To change where a drive's JSON is saved:
 
 ### Change the Schedule
 
-The workflow runs daily at midnight UTC. To change this:
+The workflow runs daily at 08:17 UTC (12:17 AM PST / 1:17 AM PDT). To change this:
 
 1. Edit `.github/workflows/update-songs.yml`
 2. Find the `cron` line under `schedule`
@@ -370,6 +370,10 @@ Examples:
 - Every 6 hours: `0 */6 * * *`
 - Every Monday at 9 AM UTC: `0 9 * * 1`
 - Twice daily (6 AM and 6 PM UTC): `0 6,18 * * *`
+
+## GitHub Pages publishing and photo gallery
+
+For the one-time migration to the GitHub Actions publishing source and the photo/video gallery configuration, see the [Photos and videos section in README.md](README.md#photos-and-videos). The existing songbook secrets remain the same. The synchronization workflow now explicitly deploys a static Pages artifact instead of relying on the automated commit to trigger a branch-based Pages build.
 
 ## Next Steps
 

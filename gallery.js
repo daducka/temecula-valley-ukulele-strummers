@@ -1,0 +1,220 @@
+(() => {
+    'use strict';
+    const get = id => document.getElementById(id);
+    const idPattern = /^[A-Za-z0-9_-]+$/;
+
+    function driveUrl(item, action) {
+        const url = new URL(`https://drive.google.com/file/d/${encodeURIComponent(item.id)}/${action}`);
+        if (item.resourceKey) url.searchParams.set('resourcekey', item.resourceKey);
+        return url.href;
+    }
+
+    async function fetchJSON(path) {
+        const response = await fetch(path, { cache: 'no-cache' });
+        if (!response.ok) throw new Error(`Could not load ${path}`);
+        return response.json();
+    }
+
+    document.addEventListener('DOMContentLoaded', async () => {
+        const tabs = get('gallery-tabs');
+        if (!tabs) return;
+        const filters = get('gallery-filters');
+        const status = get('gallery-status');
+        const container = get('gallery-items');
+        const viewer = get('media-viewer');
+        const viewerMedia = get('viewer-media');
+        const cache = new Map();
+        let collection = null;
+        let generation = 0;
+        let items = [];
+        let visibleItems = [];
+        let filter = 'all';
+        let viewerIndex = -1;
+        let opener = null;
+
+        function updateFilters() {
+            filters.querySelectorAll('button').forEach(button => {
+                const active = filter === button.dataset.filter;
+                button.classList.toggle('active', active);
+                button.setAttribute('aria-pressed', String(active));
+            });
+        }
+
+        function showViewer(index) {
+            if (index < 0 || index >= visibleItems.length) return;
+            viewerIndex = index;
+            const item = visibleItems[index];
+            get('viewer-title').textContent = item.name;
+            get('viewer-original').href = driveUrl(item, 'view');
+            get('viewer-prev').disabled = index === 0;
+            get('viewer-next').disabled = index === visibleItems.length - 1;
+            // Only instantiate one Drive player. Removing its iframe stops playback.
+            const frame = document.createElement('iframe');
+            frame.src = driveUrl(item, 'preview');
+            frame.title = item.type === 'video' ? `Video: ${item.name}` : `Photo: ${item.name}`;
+            frame.allow = 'autoplay; fullscreen';
+            frame.allowFullscreen = true;
+            viewerMedia.replaceChildren(frame);
+            if (!viewer.open) {
+                viewer.showModal();
+                document.body.classList.add('modal-open');
+            }
+        }
+
+        function card(item, index) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'media-card';
+            button.setAttribute('aria-label', `${item.type === 'video' ? 'Play video' : 'View photo'}: ${item.name}`);
+            const preview = document.createElement('div');
+            preview.className = 'media-card-preview';
+            const placeholder = document.createElement('span');
+            placeholder.className = 'media-placeholder';
+            placeholder.textContent = item.type === 'video' ? 'Video' : 'Photo';
+            preview.append(placeholder);
+            // Only use same-origin, generated previews, not arbitrary manifest URLs.
+            const expectedThumbnail = `media-thumbnails/${collection.id}/${item.id}.jpg`;
+            if (item.thumbnail === expectedThumbnail) {
+                const image = document.createElement('img');
+                image.loading = 'lazy';
+                image.decoding = 'async';
+                image.alt = '';
+                image.addEventListener('error', () => image.remove(), { once: true });
+                image.src = expectedThumbnail;
+                preview.append(image);
+            }
+            if (item.type === 'video') {
+                const play = document.createElement('span');
+                play.className = 'media-play';
+                play.textContent = '▶';
+                play.setAttribute('aria-hidden', 'true');
+                preview.append(play);
+            }
+            const title = document.createElement('span');
+            title.className = 'media-card-title';
+            title.textContent = item.name;
+            button.append(preview, title);
+            button.addEventListener('click', () => {
+                opener = button;
+                showViewer(index);
+            });
+            return button;
+        }
+
+        function render() {
+            container.replaceChildren();
+            const filtered = items.filter(item => filter === 'all' || item.type === filter);
+            // Group by album, preserving newest-first order within each album and group.
+            const groups = new Map();
+            for (const item of filtered) {
+                const label = item.album.length ? item.album.join(' / ') : 'General';
+                const key = JSON.stringify(item.album);
+                if (!groups.has(key)) groups.set(key, { label, entries: [] });
+                groups.get(key).entries.push(item);
+            }
+            visibleItems = [...groups.values()].flatMap(group => group.entries);
+            status.textContent = visibleItems.length
+                ? `${visibleItems.length} ${visibleItems.length === 1 ? 'item' : 'items'}`
+                : 'No matching photos or videos yet.';
+            let index = 0;
+            for (const { label, entries } of groups.values()) {
+                const section = document.createElement('section');
+                if (groups.size > 1 || entries[0].album.length) {
+                    const heading = document.createElement('h2');
+                    heading.textContent = label;
+                    section.append(heading);
+                }
+                const grid = document.createElement('div');
+                grid.className = 'media-grid';
+                entries.forEach(item => grid.append(card(item, index++)));
+                section.append(grid);
+                container.append(section);
+            }
+        }
+
+        async function selectCollection(next) {
+            const request = ++generation;
+            collection = next;
+            filter = 'all';
+            items = [];
+            visibleItems = [];
+            updateFilters();
+            container.replaceChildren();
+            filters.hidden = true;
+            tabs.querySelectorAll('button').forEach(button => {
+                const active = button.dataset.collection === next.id;
+                button.classList.toggle('active', active);
+                button.setAttribute('aria-pressed', String(active));
+            });
+            if (next.comingSoon) {
+                status.textContent = 'Coming Soon…';
+                return;
+            }
+            status.textContent = 'Loading photos and videos…';
+            try {
+                if (!cache.has(next.id)) {
+                    const data = await fetchJSON(`photos-${next.id}.json`);
+                    if (!Array.isArray(data)) throw new Error('Invalid gallery manifest');
+                    cache.set(next.id, data.filter(item =>
+                        item && typeof item.id === 'string' && idPattern.test(item.id) &&
+                        typeof item.name === 'string' && ['photo', 'video'].includes(item.type)
+                    ).map(item => ({ ...item, album: Array.isArray(item.album) ?
+                        item.album.filter(part => typeof part === 'string') : [] })));
+                }
+                if (request !== generation) return;
+                items = cache.get(next.id);
+                filters.hidden = false;
+                render();
+            } catch (error) {
+                if (request !== generation) return;
+                console.error(error);
+                status.textContent = 'The gallery is temporarily unavailable. Please try again later.';
+            }
+        }
+
+        filters.addEventListener('click', event => {
+            const button = event.target.closest('button[data-filter]');
+            if (!button || filters.hidden) return;
+            filter = button.dataset.filter;
+            updateFilters();
+            render();
+        });
+        get('viewer-close').addEventListener('click', () => viewer.close());
+        get('viewer-prev').addEventListener('click', () => showViewer(viewerIndex - 1));
+        get('viewer-next').addEventListener('click', () => showViewer(viewerIndex + 1));
+        viewer.addEventListener('click', event => {
+            if (event.target === viewer) viewer.close();
+        });
+        viewer.addEventListener('close', () => {
+            viewerMedia.replaceChildren();
+            document.body.classList.remove('modal-open');
+            if (opener && opener.isConnected) opener.focus();
+            opener = null;
+        });
+        viewer.addEventListener('keydown', event => {
+            if (event.key === 'ArrowLeft') showViewer(viewerIndex - 1);
+            if (event.key === 'ArrowRight') showViewer(viewerIndex + 1);
+        });
+
+        try {
+            const config = await fetchJSON('photos-config.json');
+            const collections = config.collections.filter(item => idPattern.test(item.id));
+            if (!collections.length) throw new Error('No collections configured');
+            for (const entry of collections) {
+                const button = document.createElement('button');
+                button.className = 'tab-btn';
+                button.type = 'button';
+                button.dataset.collection = entry.id;
+                button.textContent = entry.displayName;
+                button.setAttribute('aria-pressed', 'false');
+                button.addEventListener('click', () => selectCollection(entry));
+                tabs.append(button);
+            }
+            // Show the first available gallery rather than an empty Coming Soon tab.
+            await selectCollection(collections.find(entry => !entry.comingSoon) || collections[0]);
+        } catch (error) {
+            console.error(error);
+            status.textContent = 'The gallery is temporarily unavailable. Please try again later.';
+        }
+    });
+})();
