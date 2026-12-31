@@ -1,58 +1,173 @@
-name: Update Songs from Google Drive
+name: Sync Google Drive and deploy website
 
 on:
-  # Run daily at midnight UTC
+  # 12:17 AM Pacific Standard Time / 1:17 AM Pacific Daylight Time.
   schedule:
-    - cron: '0 0 * * *'
-  
-  # Allow manual trigger
+    - cron: '17 8 * * *'
+  push:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      verify_gallery_only:
+        description: Verify Google Drive gallery without publishing
+        type: boolean
+        default: false
+  pull_request:
+    branches: [main]
+
+# Serialize the entire sync/deploy sequence, including manual runs.
+concurrency:
+  group: github-pages-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  update-songs:
+  test-pr:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - run: node --check gallery.js
+
+  verify-gallery:
+    # Manual feature-branch runs always verify only. On main, opt in via the input.
+    if: github.event_name == 'workflow_dispatch' && (github.ref != 'refs/heads/main' || inputs.verify_gallery_only)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Verify against live Google Drive
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+        run: python scripts/build_photos_json.py --output gallery-check
+
+      - name: Summarize discovered media
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          manifests = sorted(Path("gallery-check").glob("photos-*.json"))
+          if not manifests:
+              raise SystemExit("No gallery manifests were generated")
+          rows = ["## Live Drive gallery verification", "", "| Collection | Photos | Videos | Thumbnails |", "|---|---:|---:|---:|"]
+          for manifest in manifests:
+              items = json.loads(manifest.read_text(encoding="utf-8"))
+              photos = sum(item["type"] == "photo" for item in items)
+              videos = sum(item["type"] == "video" for item in items)
+              thumbs = sum(bool(item.get("thumbnail")) for item in items)
+              rows.append(f"| {manifest.stem} | {photos} | {videos} | {thumbs} |")
+              print(f"{manifest.stem}: {photos} photos, {videos} videos, {thumbs} thumbnails")
+              if not items:
+                  print(f"::warning::{manifest.stem} is empty; compare with the shared Drive folder")
+          rows += ["", "No repository changes or website deployment were made. Download the gallery-check artifact for the exact media list and previews."]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(rows) + "\n")
+          PY
+
+      - name: Upload verification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gallery-check
+          path: gallery-check/
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    if: github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.verify_gallery_only)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pages: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-      
+        with:
+          ref: main
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-          cache: 'pip'
-      
+          cache: pip
+
       - name: Install dependencies
-        run: |
-          pip install -r requirements.txt
-      
-      - name: Build songs.json files
+        run: pip install -r requirements.txt
+
+      - name: Test gallery sync
+        run: python -m unittest discover -s tests -v
+
+      - name: Check gallery JavaScript syntax
+        run: node --check gallery.js
+
+      - name: Sync songbooks
         env:
           SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
           DRIVE_FOLDER_ID_TVUS: ${{ secrets.DRIVE_FOLDER_ID_TVUS }}
           DRIVE_FOLDER_ID_GTS: ${{ secrets.DRIVE_FOLDER_ID_GTS }}
           CONFIG_PATH: config.json
+        run: python scripts/build_songs_json.py
+
+      - name: Stage static website
         run: |
-          python scripts/build_songs_json.py
-      
-      - name: Check for changes
-        id: git-check
+          mkdir -p _site
+          cp *.html *.css *.js *.json CNAME _site/
+          cp -R images _site/images
+
+      - name: Sync public photos and video listings
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+        run: python scripts/build_photos_json.py --output _site
+
+      - name: Commit songbook changes
         run: |
-          git diff --exit-code songs-*.json || echo "changed=true" >> $GITHUB_OUTPUT
-      
-      - name: Commit and push changes
-        if: steps.git-check.outputs.changed == 'true'
-        run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
           git add songs-*.json
-          git commit -m "Update songs JSON files from Google Drive"
-          git push
-      
-      - name: No changes detected
-        if: steps.git-check.outputs.changed != 'true'
-        run: |
-          echo "No changes to songs.json - skipping commit"
+          if ! git diff --cached --quiet; then
+            git commit -m "Update songs JSON files from Google Drive"
+            git push origin HEAD:main
+          fi
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload website artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

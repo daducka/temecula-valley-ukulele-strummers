@@ -1,0 +1,14 @@
+{
+  "collections": [
+    {
+      "id": "tvus",
+      "displayName": "TVUS",
+      "comingSoon": true
+    },
+    {
+      "id": "gts",
+      "displayName": "GTS",
+      "folderId": "1LwoGa3V5tSq-9MKMqTDUFDwk6Ns12ARQ"
+    }
+  ]
+}

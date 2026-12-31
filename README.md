@@ -27,7 +27,7 @@ For detailed setup instructions, see [SETUP.md](SETUP.md).
 
 ## Updating Songs
 
-Songs are automatically updated daily at midnight UTC. You can also:
+Songs and galleries are automatically updated daily at 08:17 UTC. You can also:
 - Manually trigger the workflow from the Actions tab
 - The workflow fetches PDFs from the configured Google Drive folders
 - Changes are automatically committed back to the repository
@@ -49,3 +49,46 @@ To add a new drive source:
 - `scripts/build_songs_json.py` - Python script to fetch songs from multiple Google Drive folders
 - `.github/workflows/update-songs.yml` - GitHub Actions workflow
 - `screenshots/` - Website screenshots
+
+## Photos and videos
+
+The Photos page has TVUS and GTS tabs. GTS is live; TVUS shows Coming Soon.
+The public Google Drive roots are defined in `photos-config.json`; original media
+remains in Drive. The scheduled build checks all public descendants, generates
+small thumbnails and a JSON manifest in the Pages artifact, and embeds Drive
+players on demand. Generated gallery data and images are not committed to Git.
+
+**One-time GitHub Pages migration:** in Settings → Pages → Build and deployment,
+change Source to **GitHub Actions** (leave the existing custom domain as is).
+After merging the workflow change, run **Sync Google Drive and deploy website**
+from the Actions tab on `main`. The workflow syncs songs and media and deploys
+directly on each successful run. It also runs on pushes to main and nightly at
+08:17 UTC (12:17 AM PST / 1:17 AM PDT; scheduled starts can be delayed).
+
+The current service account must have Viewer access to each approved folder,
+and its contents must be publicly link-viewable. Only media returned by Drive's public visibility filters (`anyoneWithLink` or
+`anyoneCanFind`) is published; restricted items and shortcuts are skipped. This
+works with Viewer access and does not require permission-list or edit privileges.
+If the root is inaccessible or a Drive API request fails, the build stops
+instead of publishing an incomplete gallery. If a preview is unavailable, the
+card still links to the original Drive viewer.
+
+To activate TVUS later, share the new folder with the existing service account
+and enable link viewing. Replace the TVUS `comingSoon` value with its public
+`folderId` in `photos-config.json`. No new Google Cloud project or secret is needed.
+Run the workflow and verify photos and videos in a signed-out browser.
+
+Local gallery sync (requires the existing service-account JSON credential via
+the `SERVICE_ACCOUNT_JSON` environment variable; do not commit credentials):
+
+```sh
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python scripts/build_photos_json.py --output _site
+```
+
+The songbook JSON files continue to be committed when they change; gallery
+manifests and thumbnails are regenerated in the deployment artifact instead.
+The site deploys explicitly even when only gallery data changes. Removing public
+media from Drive removes it from the next successful deployment; the old
+deployment may remain cached temporarily.
