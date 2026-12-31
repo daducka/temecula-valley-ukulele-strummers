@@ -26,7 +26,7 @@ permissions:
 jobs:
   test-pr:
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -36,6 +36,12 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python -m unittest discover -s tests -v
       - run: node --check gallery.js
+      - name: Install browser test dependencies
+        run: |
+          npm install --no-save --no-package-lock playwright@1.56.1
+          npx playwright install --with-deps chromium
+      - name: Test responsive viewer
+        run: node tests/gallery_browser_test.cjs
 
   verify-gallery:
     # Manual feature-branch runs always verify only. On main, opt in via the input.
@@ -70,14 +76,15 @@ jobs:
           manifests = sorted(Path("gallery-check").glob("photos-*.json"))
           if not manifests:
               raise SystemExit("No gallery manifests were generated")
-          rows = ["## Live Drive gallery verification", "", "| Collection | Photos | Videos | Thumbnails |", "|---|---:|---:|---:|"]
+          rows = ["## Live Drive gallery verification", "", "| Collection | Photos | Videos | Thumbnails | Full-screen photo previews |", "|---|---:|---:|---:|---:|"]
           for manifest in manifests:
               items = json.loads(manifest.read_text(encoding="utf-8"))
               photos = sum(item["type"] == "photo" for item in items)
               videos = sum(item["type"] == "video" for item in items)
               thumbs = sum(bool(item.get("thumbnail")) for item in items)
-              rows.append(f"| {manifest.stem} | {photos} | {videos} | {thumbs} |")
-              print(f"{manifest.stem}: {photos} photos, {videos} videos, {thumbs} thumbnails")
+              previews = sum(bool(item.get("preview")) for item in items)
+              rows.append(f"| {manifest.stem} | {photos} | {videos} | {thumbs} | {previews} |")
+              print(f"{manifest.stem}: {photos} photos, {videos} videos, {thumbs} thumbnails, {previews} full-screen photo previews")
               if not items:
                   print(f"::warning::{manifest.stem} is empty; compare with the shared Drive folder")
           rows += ["", "No repository changes or website deployment were made. Download the gallery-check artifact for the exact media list and previews."]

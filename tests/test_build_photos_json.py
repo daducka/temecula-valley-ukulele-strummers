@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from PIL import Image
-from scripts.build_photos_json import FOLDER, build_gallery, escape_query_value, scan_folder
+from scripts.build_photos_json import FOLDER, MAX_PHOTO_BYTES, build_gallery, escape_query_value, media_dimensions, scan_folder
 
 
 class Request:
@@ -18,6 +18,8 @@ class Request:
 
 class FakeDrive:
     def __init__(self):
+        self.media_reads = []
+        self.originals = {}
         self.public = {"root", "album", "photo", "video", "nested", "shortcut", "extra"}
         self.children = {
             "root": [
@@ -46,6 +48,12 @@ class FakeDrive:
 
     def get(self, **kwargs):
         return Request({"id": kwargs["fileId"], "name": "GTS Photos", "mimeType": FOLDER})
+
+    def get_media(self, **kwargs):
+        file_id = kwargs["fileId"]
+        self.media_reads.append(file_id)
+        assert file_id != "video", "Must not download video content"
+        return Request(self.originals[file_id])
 
     def list(self, **kwargs):
         query = kwargs["q"]
@@ -120,6 +128,57 @@ class TestGallery(unittest.TestCase):
         drive = FakeDrive()
         drive.children["root"] = []
         self.assertEqual(scan_folder(drive, "root"), [])
+
+    def test_media_dimensions_and_rotation(self):
+        self.assertEqual(media_dimensions(
+            {"imageMediaMetadata": {"width": 3000, "height": 2000, "rotation": 1}}, "photo"
+        ), {"width": 2000, "height": 3000})
+        self.assertEqual(media_dimensions(
+            {"videoMediaMetadata": {"width": 1080, "height": 1920}}, "video"
+        ), {"width": 1080, "height": 1920})
+        self.assertEqual(media_dimensions({}, "video"), {})
+
+    def test_high_resolution_photo_preview_oriented_and_video_not_downloaded(self):
+        drive = FakeDrive()
+        original = io.BytesIO()
+        image = Image.new("RGB", (3000, 2000), "blue")
+        exif = image.getexif()
+        exif[274] = 6
+        image.save(original, "JPEG", exif=exif)
+        drive.originals["photo"] = original.getvalue()
+        drive.children["root"][0]["size"] = str(len(drive.originals["photo"]))
+        drive.children["album"][0].update(
+            size="10000", videoMediaMetadata={"width": 1080, "height": 1920}
+        )
+        drive.children["album"][1]["size"] = str(MAX_PHOTO_BYTES + 1)
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            build_gallery(drive, Session(), {"collections": [{"id": "gts", "folderId": "root"}]}, output)
+            items = {item["id"]: item for item in json.loads((output / "photos-gts.json").read_text())}
+            photo, video = items["photo"], items["video"]
+            self.assertEqual(drive.media_reads, ["photo"])
+            self.assertEqual((photo["width"], photo["height"]), (1280, 1920))
+            self.assertNotIn("_size", photo)
+            self.assertNotIn("_thumbnailLink", photo)
+            with Image.open(output / photo["preview"]) as preview:
+                self.assertEqual(preview.size, (1280, 1920))
+                self.assertFalse(preview.getexif())
+            with Image.open(output / photo["thumbnail"]) as thumb:
+                self.assertEqual(max(thumb.size), 640)
+            self.assertNotIn("preview", video)
+            self.assertEqual((video["width"], video["height"]), (1080, 1920))
+            self.assertNotIn("preview", items["nested"])
+
+    def test_failed_original_download_keeps_thumbnail_and_viewer_fallback(self):
+        drive = FakeDrive()
+        drive.children["root"][0]["size"] = "10000"
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp)
+            build_gallery(drive, Session(), {"collections": [{"id": "gts", "folderId": "root"}]}, output)
+            photo = next(item for item in json.loads((output / "photos-gts.json").read_text()) if item["id"] == "photo")
+            self.assertIn("thumbnail", photo)
+            self.assertNotIn("preview", photo)
+            self.assertEqual((photo["width"], photo["height"]), (640, 480))
 
     def test_artifact_thumbnails_and_public_manifest(self):
         with tempfile.TemporaryDirectory() as temp:

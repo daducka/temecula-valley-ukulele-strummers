@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Build a public media gallery from explicitly shared Drive folders.
 
-Only metadata and small previews are published. Original media stays in Drive.
-Do not persist ephemeral Drive thumbnail URLs or download video files.
+Only metadata and optimized previews are published. Original media stays in Drive.
+Photo originals are read temporarily to make viewer previews; never download video files.
 """
 import argparse
 import io
@@ -18,6 +18,10 @@ FOLDER = "application/vnd.google-apps.folder"
 ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
 PUBLIC_VISIBILITY = "(visibility = 'anyoneWithLink' or visibility = 'anyoneCanFind')"
 MAX_THUMBNAIL_BYTES = 8 * 1024 * 1024
+MAX_PHOTO_BYTES = 40 * 1024 * 1024
+MAX_PHOTO_PIXELS = 65_000_000
+PHOTO_PREVIEW_EDGE = 1920
+THUMBNAIL_EDGE = 640
 
 
 def execute(request):
@@ -72,6 +76,16 @@ def media_type(mime):
     return None
 
 
+def media_dimensions(file, kind):
+    metadata = file.get("imageMediaMetadata" if kind == "photo" else "videoMediaMetadata") or {}
+    width, height = metadata.get("width"), metadata.get("height")
+    if not (isinstance(width, int) and isinstance(height, int) and width > 0 and height > 0):
+        return {}
+    if kind == "photo" and isinstance(metadata.get("rotation"), int) and metadata["rotation"] % 2:
+        width, height = height, width
+    return {"width": width, "height": height}
+
+
 def scan_folder(service, root_id):
     """Return public photos/videos, recursively, excluding shortcuts and private branches."""
     if not ID_PATTERN.fullmatch(root_id):
@@ -93,7 +107,8 @@ def scan_folder(service, root_id):
             service.files().list, "files",
             q=f"'{folder_id}' in parents and trashed = false and {PUBLIC_VISIBILITY}",
             fields=("nextPageToken,incompleteSearch,files(id,name,mimeType,createdTime,modifiedTime,"
-                    "resourceKey,thumbnailLink)"),
+                    "resourceKey,thumbnailLink,size,imageMediaMetadata(width,height,rotation),"
+                    "videoMediaMetadata(width,height))"),
             spaces="drive", pageSize=100,
             supportsAllDrives=True, includeItemsFromAllDrives=True,
         ):
@@ -116,7 +131,9 @@ def scan_folder(service, root_id):
                 "createdTime": file.get("createdTime", ""),
                 "modifiedTime": file.get("modifiedTime", ""),
                 "resourceKey": file.get("resourceKey", ""),
+                **media_dimensions(file, kind),
                 # Kept only in memory; never serialized.
+                "_size": file.get("size"),
                 "_thumbnailLink": file.get("thumbnailLink"),
             })
 
@@ -148,13 +165,63 @@ def save_thumbnail(session, url, destination):
                     return False
         with Image.open(io.BytesIO(data)) as image:
             preview = ImageOps.exif_transpose(image)
-            preview.thumbnail((640, 640), Image.Resampling.LANCZOS)
-            preview.convert("RGB").save(destination, format="JPEG", quality=85, optimize=True)
-        return True
+            preview.thumbnail((THUMBNAIL_EDGE, THUMBNAIL_EDGE), Image.Resampling.LANCZOS)
+            preview.convert("RGB").save(destination, format="JPEG", quality=85, optimize=True, exif=b"")
+            return preview.size
     except Exception:
         # A missing/processing thumbnail is normal; the original Drive viewer remains available.
         destination.unlink(missing_ok=True)
         return False
+
+
+def save_photo_previews(service, item, preview_path, thumbnail_path):
+    """Read an eligible public still photo and create web-sized, EXIF-free JPEGs.
+
+    Never read video data. Reject oversized or unsupported stills and let the
+    regular Drive viewer handle those formats instead.
+    """
+    if item["type"] != "photo":
+        return None
+    try:
+        size = int(item.get("_size") or 0)
+        if not 0 < size <= MAX_PHOTO_BYTES:
+            return None
+        data = execute(service.files().get_media(fileId=item["id"], supportsAllDrives=True))
+        if not isinstance(data, bytes) or len(data) > MAX_PHOTO_BYTES:
+            return None
+        with Image.open(io.BytesIO(data)) as original:
+            if original.width * original.height > MAX_PHOTO_PIXELS:
+                return None
+            # Respect camera/phone orientation, not the encoded pixel order.
+            preview = ImageOps.exif_transpose(original)
+            preview.thumbnail((PHOTO_PREVIEW_EDGE, PHOTO_PREVIEW_EDGE), Image.Resampling.LANCZOS)
+            preview = preview.convert("RGB")
+            preview.save(preview_path, format="JPEG", quality=86, optimize=True, exif=b"")
+            width, height = preview.size
+            preview.thumbnail((THUMBNAIL_EDGE, THUMBNAIL_EDGE), Image.Resampling.LANCZOS)
+            preview.save(thumbnail_path, format="JPEG", quality=82, optimize=True, exif=b"")
+            return width, height
+    except Exception:
+        # No original media is persisted, including on errors.
+        preview_path.unlink(missing_ok=True)
+        thumbnail_path.unlink(missing_ok=True)
+        return None
+
+
+def set_fallback_dimensions(item, thumbnail_size):
+    if not thumbnail_size:
+        return
+    width, height = thumbnail_size
+    if not item.get("width") or not item.get("height"):
+        item.update(width=width, height=height)
+    elif item["type"] == "video":
+        # Some rotated phone video metadata describes the encoded rather than
+        # display orientation. A portrait poster confirms a portrait player.
+        metadata_ratio = item["width"] / item["height"]
+        poster_ratio = width / height
+        if ((metadata_ratio > 1.15 and poster_ratio < 1 / 1.15)
+                or (metadata_ratio < 1 / 1.15 and poster_ratio > 1.15)):
+            item.update(width=item["height"], height=item["width"])
 
 
 def build_gallery(service, session, config, output):
@@ -172,16 +239,31 @@ def build_gallery(service, session, config, output):
         items = scan_folder(service, folder_id)
         thumb_dir = output / "media-thumbnails" / collection_id
         thumb_dir.mkdir(parents=True, exist_ok=True)
+        preview_dir = output / "media-previews" / collection_id
+        preview_dir.mkdir(parents=True, exist_ok=True)
         count = 0
+        viewer_count = 0
         for item in items:
-            thumbnail = item.pop("_thumbnailLink")
-            destination = thumb_dir / f'{item["id"]}.jpg'
-            if save_thumbnail(session, thumbnail, destination):
-                item["thumbnail"] = destination.relative_to(output).as_posix()
+            thumbnail_link = item.pop("_thumbnailLink")
+            thumbnail_path = thumb_dir / f'{item["id"]}.jpg'
+            preview_path = preview_dir / f'{item["id"]}.jpg'
+            dimensions = save_photo_previews(service, item, preview_path, thumbnail_path)
+            item.pop("_size", None)
+            if dimensions:
+                item["preview"] = preview_path.relative_to(output).as_posix()
+                item["thumbnail"] = thumbnail_path.relative_to(output).as_posix()
+                item["width"], item["height"] = dimensions
                 count += 1
+                viewer_count += 1
+            else:
+                thumbnail_size = save_thumbnail(session, thumbnail_link, thumbnail_path)
+                if thumbnail_size:
+                    item["thumbnail"] = thumbnail_path.relative_to(output).as_posix()
+                    set_fallback_dimensions(item, thumbnail_size)
+                    count += 1
         manifest = output / f"photos-{collection_id}.json"
         manifest.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"{collection_id}: {len(items)} public media files, {count} previews")
+        print(f"{collection_id}: {len(items)} public media files, {count} thumbnails, {viewer_count} full-screen photo previews")
 
 
 def main():
