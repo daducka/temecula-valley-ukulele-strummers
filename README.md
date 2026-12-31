@@ -55,8 +55,13 @@ To add a new drive source:
 The Photos page has TVUS and GTS tabs. GTS is live; TVUS shows Coming Soon.
 The public Google Drive roots are defined in `photos-config.json`; original media
 remains in Drive. The scheduled build checks all public descendants, generates
-small thumbnails and a JSON manifest in the Pages artifact, and embeds Drive
-players on demand. Generated gallery data and images are not committed to Git.
+small thumbnails, up to 1920px optimized photo previews, media dimensions and a JSON
+manifest in the Pages artifact. Photos open directly in a viewport-sized lightbox;
+videos use a Drive player fitted to their aspect ratio. Photo originals are read
+temporarily (up to 40 MiB per photo), re-encoded without EXIF metadata, and never
+published as original files. Oversized or unsupported images fall back to the
+Drive viewer. Video content is never downloaded. Generated gallery data and images
+are not committed to Git.
 
 **One-time GitHub Pages migration:** in Settings → Pages → Build and deployment,
 change Source to **GitHub Actions** (leave the existing custom domain as is).

@@ -40,32 +40,75 @@
             });
         }
 
+        function mediaAsset(item, field, directory) {
+            const expected = `${directory}/${collection.id}/${item.id}.jpg`;
+            return item[field] === expected ? expected : null;
+        }
+
+        function sizeFrame() {
+            const frame = viewerMedia.querySelector('iframe');
+            if (!frame || !viewer.open) return;
+            const width = viewerMedia.clientWidth;
+            const height = viewerMedia.clientHeight;
+            if (!width || !height) return;
+            const ratio = Number(frame.dataset.aspectRatio);
+            const fittedWidth = Math.min(width, height * ratio);
+            frame.style.width = `${fittedWidth}px`;
+            frame.style.height = `${fittedWidth / ratio}px`;
+        }
+
+        function showDriveFrame(item) {
+            // Fit the player to the media dimensions, not a fixed landscape rectangle.
+            const frame = document.createElement('iframe');
+            const ratio = Number(item.width) / Number(item.height);
+            frame.dataset.aspectRatio = String(Number.isFinite(ratio) && ratio > 0
+                ? ratio : (item.type === 'video' ? 16 / 9 : 4 / 3));
+            frame.src = driveUrl(item, 'preview');
+            frame.title = item.type === 'video' ? 'Video player' : 'Photo viewer';
+            frame.allow = 'autoplay; fullscreen';
+            frame.allowFullscreen = true;
+            viewerMedia.replaceChildren(frame);
+            sizeFrame();
+        }
+
         function showViewer(index) {
             if (index < 0 || index >= visibleItems.length) return;
             viewerIndex = index;
             const item = visibleItems[index];
-            get('viewer-title').textContent = item.name;
-            get('viewer-original').href = driveUrl(item, 'view');
+            get('viewer-counter').textContent = `${index + 1} / ${visibleItems.length}`;
             get('viewer-prev').disabled = index === 0;
             get('viewer-next').disabled = index === visibleItems.length - 1;
-            // Only instantiate one Drive player. Removing its iframe stops playback.
-            const frame = document.createElement('iframe');
-            frame.src = driveUrl(item, 'preview');
-            frame.title = item.type === 'video' ? `Video: ${item.name}` : `Photo: ${item.name}`;
-            frame.allow = 'autoplay; fullscreen';
-            frame.allowFullscreen = true;
-            viewerMedia.replaceChildren(frame);
+            viewerMedia.replaceChildren();
             if (!viewer.open) {
                 viewer.showModal();
                 document.body.classList.add('modal-open');
             }
+
+            const preview = item.type === 'photo' && mediaAsset(item, 'preview', 'media-previews');
+            if (preview) {
+                const image = document.createElement('img');
+                image.alt = item.album.length ? `Photo from ${item.album.join(' / ')}` : 'Club photo';
+                image.decoding = 'async';
+                image.draggable = false;
+                image.addEventListener('error', () => {
+                    // Ignore an error from an image the visitor has already navigated away from.
+                    if (viewer.open && viewerMedia.contains(image)) showDriveFrame(item);
+                }, { once: true });
+                viewerMedia.replaceChildren(image);
+                image.src = preview;
+            } else {
+                // Video files remain hosted by Drive. Photos with unavailable or
+                // unsupported original formats can still use the Drive viewer.
+                showDriveFrame(item);
+            }
+            requestAnimationFrame(sizeFrame);
         }
 
         function card(item, index) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'media-card';
-            button.setAttribute('aria-label', `${item.type === 'video' ? 'Play video' : 'View photo'}: ${item.name}`);
+            button.setAttribute('aria-label', `${item.type === 'video' ? 'Play video' : 'View photo'} ${index + 1}`);
             const preview = document.createElement('div');
             preview.className = 'media-card-preview';
             const placeholder = document.createElement('span');
@@ -73,8 +116,8 @@
             placeholder.textContent = item.type === 'video' ? 'Video' : 'Photo';
             preview.append(placeholder);
             // Only use same-origin, generated previews, not arbitrary manifest URLs.
-            const expectedThumbnail = `media-thumbnails/${collection.id}/${item.id}.jpg`;
-            if (item.thumbnail === expectedThumbnail) {
+            const expectedThumbnail = mediaAsset(item, 'thumbnail', 'media-thumbnails');
+            if (expectedThumbnail) {
                 const image = document.createElement('img');
                 image.loading = 'lazy';
                 image.decoding = 'async';
@@ -90,10 +133,7 @@
                 play.setAttribute('aria-hidden', 'true');
                 preview.append(play);
             }
-            const title = document.createElement('span');
-            title.className = 'media-card-title';
-            title.textContent = item.name;
-            button.append(preview, title);
+            button.append(preview);
             button.addEventListener('click', () => {
                 opener = button;
                 showViewer(index);
@@ -182,11 +222,34 @@
         get('viewer-close').addEventListener('click', () => viewer.close());
         get('viewer-prev').addEventListener('click', () => showViewer(viewerIndex - 1));
         get('viewer-next').addEventListener('click', () => showViewer(viewerIndex + 1));
-        viewer.addEventListener('click', event => {
-            if (event.target === viewer) viewer.close();
-        });
+        if (typeof ResizeObserver !== 'undefined') {
+            new ResizeObserver(sizeFrame).observe(viewerMedia);
+        } else {
+            window.addEventListener('resize', sizeFrame);
+        }
+        let swipeStart = null;
+        viewerMedia.addEventListener('touchstart', event => {
+            if (event.touches.length !== 1 || event.target.tagName !== 'IMG') {
+                swipeStart = null;
+                return;
+            }
+            const touch = event.touches[0];
+            swipeStart = { x: touch.clientX, y: touch.clientY };
+        }, { passive: true });
+        viewerMedia.addEventListener('touchend', event => {
+            if (!swipeStart) return;
+            const touch = event.changedTouches[0];
+            const dx = touch.clientX - swipeStart.x;
+            const dy = touch.clientY - swipeStart.y;
+            swipeStart = null;
+            if (Math.abs(dx) > 60 && Math.abs(dx) > 1.5 * Math.abs(dy)) {
+                showViewer(viewerIndex + (dx < 0 ? 1 : -1));
+            }
+        }, { passive: true });
+        viewerMedia.addEventListener('touchcancel', () => { swipeStart = null; });
         viewer.addEventListener('close', () => {
             viewerMedia.replaceChildren();
+            swipeStart = null;
             document.body.classList.remove('modal-open');
             if (opener && opener.isConnected) opener.focus();
             opener = null;
