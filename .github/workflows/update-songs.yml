@@ -7,12 +7,17 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      verify_gallery_only:
+        description: Verify Google Drive gallery without publishing
+        type: boolean
+        default: false
   pull_request:
     branches: [main]
 
 # Serialize the entire sync/deploy sequence, including manual runs.
 concurrency:
-  group: github-pages-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  group: github-pages-${{ github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -32,8 +37,64 @@ jobs:
       - run: python -m unittest discover -s tests -v
       - run: node --check gallery.js
 
+  verify-gallery:
+    # Manual feature-branch runs always verify only. On main, opt in via the input.
+    if: github.event_name == 'workflow_dispatch' && (github.ref != 'refs/heads/main' || inputs.verify_gallery_only)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Verify against live Google Drive
+        env:
+          SERVICE_ACCOUNT_JSON: ${{ secrets.SERVICE_ACCOUNT_JSON }}
+        run: python scripts/build_photos_json.py --output gallery-check
+
+      - name: Summarize discovered media
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          manifests = sorted(Path("gallery-check").glob("photos-*.json"))
+          if not manifests:
+              raise SystemExit("No gallery manifests were generated")
+          rows = ["## Live Drive gallery verification", "", "| Collection | Photos | Videos | Thumbnails |", "|---|---:|---:|---:|"]
+          for manifest in manifests:
+              items = json.loads(manifest.read_text(encoding="utf-8"))
+              photos = sum(item["type"] == "photo" for item in items)
+              videos = sum(item["type"] == "video" for item in items)
+              thumbs = sum(bool(item.get("thumbnail")) for item in items)
+              rows.append(f"| {manifest.stem} | {photos} | {videos} | {thumbs} |")
+              print(f"{manifest.stem}: {photos} photos, {videos} videos, {thumbs} thumbnails")
+              if not items:
+                  print(f"::warning::{manifest.stem} is empty; compare with the shared Drive folder")
+          rows += ["", "No repository changes or website deployment were made. Download the gallery-check artifact for the exact media list and previews."]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write("\n".join(rows) + "\n")
+          PY
+
+      - name: Upload verification artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: gallery-check
+          path: gallery-check/
+          retention-days: 1
+          if-no-files-found: error
+
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.verify_gallery_only)
     runs-on: ubuntu-latest
     permissions:
       contents: write
