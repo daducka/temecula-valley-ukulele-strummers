@@ -874,6 +874,10 @@ body.modal-open {
 .viewer-media { display: grid; place-items: center; width: 100%; height: 100%; min-height: 0; min-width: 0; overflow: hidden; }
 .viewer-media img { display: block; width: 100%; height: 100%; min-height: 0; min-width: 0; object-fit: contain; touch-action: pan-y pinch-zoom; user-select: none; }
 .viewer-media iframe { display: block; border: 0; max-width: 100%; max-height: 100%; background: #111; }
+/* Keep the whole embedded video UI visible rather than sizing its iframe to the
+   raw video aspect ratio (the player does its own letterboxing). */
+.media-viewer.is-video, .media-viewer.is-video::backdrop { background: #000; }
+.viewer-media .drive-video-frame { width: 100%; height: 100%; min-width: 0; min-height: 0; background: #000; }
 .viewer-actions { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 2px max(12px, calc((100% - 360px) / 2)); min-height: 48px; }
 .viewer-nav { background: rgba(255, 255, 255, .08); }
 /* Put filters and the item count on one line when space permits. */
