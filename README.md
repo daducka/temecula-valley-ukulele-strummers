@@ -52,12 +52,12 @@ To add a new drive source:
 
 ## Photos and videos
 
-The Photos page has TVUS and GTS tabs. GTS is live; TVUS shows Coming Soon.
+The Photos page has active TVUS and GTS collections.
 The public Google Drive roots are defined in `photos-config.json`; original media
 remains in Drive. The scheduled build checks all public descendants, generates
 small thumbnails, up to 1920px optimized photo previews, media dimensions and a JSON
 manifest in the Pages artifact. Photos open directly in a viewport-sized lightbox;
-videos use a Drive player fitted to their aspect ratio. Photo originals are read
+videos use an embedded Drive player that fills the available viewing area. Photo originals are read
 temporarily (up to 40 MiB per photo), re-encoded without EXIF metadata, and never
 published as original files. Oversized or unsupported images fall back to the
 Drive viewer. Video content is never downloaded. Generated gallery data and images
@@ -78,10 +78,12 @@ If the root is inaccessible or a Drive API request fails, the build stops
 instead of publishing an incomplete gallery. If a preview is unavailable, the
 card still links to the original Drive viewer.
 
-To activate TVUS later, share the new folder with the existing service account
-and enable link viewing. Replace the TVUS `comingSoon` value with its public
-`folderId` in `photos-config.json`. No new Google Cloud project or secret is needed.
-Run the workflow and verify photos and videos in a signed-out browser.
+To add or replace a collection, share its folder with the existing service account
+and enable link viewing. Set its `folderId` in `photos-config.json` and remove
+`comingSoon` if present. No new Google Cloud project or secret is needed.
+Before merging a folder change, run the workflow from the feature branch with
+`verify_gallery_only` enabled and check the summary for both collections. After
+deployment, verify photos and videos in a signed-out browser.
 
 Local gallery sync (requires the existing service-account JSON credential via
 the `SERVICE_ACCOUNT_JSON` environment variable; do not commit credentials):
